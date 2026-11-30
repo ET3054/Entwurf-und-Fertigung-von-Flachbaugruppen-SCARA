@@ -33,7 +33,7 @@ Dieses GitHub-Repository befasst sich mit der Entwicklung und Fertigung eines PC
  
 ```
 ├── sw/
-│   └── Code/              	                # Programmcode des SCARA-Roboters DJ01
+│   └── Code/              	            # Programmcode des SCARA-Roboters DJ01
 ├── proj/
 │   ├── Easy EDA/                           # Easy EDA Projekt der PCBs inklusive Schaltplan und PCB Layout
 │       ├── Prototyp/                       # Easy EDA Projekt des ersten Prototyps
