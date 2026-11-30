@@ -1,35 +1,59 @@
 /*
-  Studienprojekt I - Entwicklung und Inbetriebnahme eines SCARA-Roboters 
-  Jakob Cap, David Kowalczyk 
+  Studienprojekt I - Entwicklung und Inbetriebnahme eines SCARA-Roboters
 
-  SCARA_DJ01 - Steuerungssofware
-  Hardware: ESPduino32 + CNC Shield V3 + TMC2209 V1.3 + mechanische Endschalter + NEMA 17 und 11 Schrittmotoren + MG90S Servo
+  SCARA_DJ01 - Steuerungssoftware (eigene Leiterplatte, TMC2209 per UART, sensorloses Homing)
+  Hardware: ESPduino32 + eigene PCB + 4x TMC2209 (UART, DIAG) + NEMA 17 und 11 Schrittmotoren + MG90S Servo
 
-  FastAccelStepper Library: https://github.com/gin66/FastAccelStepper
+  Libraries: FastAccelStepper (gin66), TMCStepper (teemuatlut), ESP32Servo
   Orientiert an: https://howtomechatronics.com/projects/scara-robot-how-to-build-your-own-arduino-based-robot/
+
+  Homing: Motor 2 (Z) und Motor 1 (Basis) sensorlos per StallGuard.
+          Motor 3 (Arm 1) und Motor 4 (Greifer) werden VOR DEM EINSCHALTEN manuell
+          in Nullstellung gebracht (Arm gestreckt, Greifer parallel zur x-Achse).
 */
 #include <FastAccelStepper.h>
+#include <TMCStepper.h>
 #include <ESP32Servo.h>
 #include <BluetoothSerial.h>
 #include <math.h>
 
-//Definition des Endschalter-Pins
-#define LIM1    13   //Endschalter Arm1-XY-Drehung (Motor 1)
-#define LIM2    23   //Endschalter Z-Achse (Motor 2)
-#define LIM3     5   //Endschalter Arm2 XY-Drehung (Motor 3)
-#define LIM4    34   //Endschalter Greifer-Rotation (Motor 4)
+//Pins der Leiterplatte (Index 0..3 = Motor 1..4)
+#define EN_PIN   13   //Enable aller Treiber (LOW-aktiv)
+#define UART_RX  16   //Serial2 RX (Treiber-UART)
+#define UART_TX  17   //Serial2 TX
+#define SRV_PIN   4   //PWM-Pin Greifer-Servo
+const uint8_t STEP_PIN[4] = {23, 27, 32, 19};
+const uint8_t DIR_PIN[4]  = {22, 14, 33, 18};
+const uint8_t DIAG_PIN[4] = {36, 26, 35, 25};   //StallGuard-Ausgang (GPIO 35/36 sind Input-Only)
+//Zählrichtung: bei vertauschter Drehrichtung einer Achse hier auf false setzen
+const bool DIR_HIGH_UP[4] = {true, true, false, true};
 
-//Definition der Motor-/Treiberpins 
-#define Motor1_STEP 26
-#define Motor1_DIR 16   //Motor 1 Basis (Rotation Amr1)
-#define Motor2_STEP 17  
-#define Motor2_DIR 14   //Motor 2 Z-Achse (Translation Z)
-#define Motor3_STEP 25  
-#define Motor3_DIR 27   //Motor 3 Arm1 (Rotation Arm2)
-#define Motor4_STEP 19  
-#define Motor4_DIR 18   //Motor4 Arm2 (Rotation Greifer)
-#define EN_PIN  12  //Enable-Pin für alle Schrittmotortreiber (LOW-Aktiv)
-#define SRV_PIN  2  //PWM-Pin für Greifer-Servo
+//Treiber (TMC2209 per UART)
+#define R_SENSE     0.11f   //Shunt-Widerstand der StepStick-Module in Ohm
+#define MICROSTEPS  8
+//Adresse = MS1 + 2*MS2; Motor 3: nur MS2 high -> 0b10 <unsicher>
+TMC2209Stepper drv1(&Serial2, R_SENSE, 0b00);
+TMC2209Stepper drv2(&Serial2, R_SENSE, 0b01);
+TMC2209Stepper drv3(&Serial2, R_SENSE, 0b10);
+TMC2209Stepper drv4(&Serial2, R_SENSE, 0b11);
+TMC2209Stepper *Treiber[4] = {&drv1, &drv2, &drv3, &drv4};
+
+//Motorströme (RMS in mA); beim Homing halber Betriebsstrom
+const uint16_t STROM_BETRIEB[4] = {1200, 600, 750, 600};
+const uint16_t STROM_HOMING[4]  = { 600, 300, 670, 300};
+
+//StallGuard-Werte (aus dem Debug-Sketch). Motor 3 und 4: noch nicht ermittelt
+const uint8_t  SG_WERT[4]   = {100, 30, 0, 0};            //SGTHRS, DIAG bei SG_RESULT <= 2*SGTHRS
+const uint32_t SG_MIN_HZ[4] = {1200, 1200, 1200, 1200};   //StallGuard erst ab dieser Geschwindigkeit aktiv (TCOOLTHRS)
+const uint32_t HOME_HZ[4]   = {1500, 1500, 1500, 1500};   //Geschwindigkeit der Anschlagfahrt
+#define HOME_ACC          5000     //Beschleunigung der Anschlagfahrt
+#define ARM_MS             400     //DIAG wird in der Anlaufphase ignoriert
+const uint32_t HOME_TIMEOUT_MS[4] = {20000, 45000, 20000, 20000};  //Z braucht von ganz unten ca. 35 s
+#define RUECK_ROT          500     //Rückzug zwischen Grob- und Feinanfahrt, Drehachsen (Schritte, ca. 37°)
+#define RUECK_Z           1500     //Rückzug Z-Achse (Schritte, ca. 5,6 mm)
+#define Z_TOP_STEPS      28000     //oberer Anschlag (180 mm) bis Referenzhöhe (85 mm): 95 mm * SPM 105 mm * SPMc
+#define M1_MITTE_KORR        0     //Feinkorrektur der Basis-Nullstellung in Schritten (bei schiefem Arm anpassen)
+#define GRENZ_ABSTAND       67     //Soft-Limit-Abstand zu den Anschlägen (ca. 5°)
 
 //Kinematische Konstanten
 #define L1     100.0  //Länge des erste Roboterarms in mm
@@ -39,76 +63,74 @@
 #define Z0     85.0 //Referenzhöhe des TCPs nach dem Homing in mm über dem Boden
 #define WMAX  155.0 //maximaler Basiswinkel ±° (konstruktiv bedingt)
 
-// Homing-Offsets (Schritte vom Endschalter bis zut absoluten Nullposition)
-#define OFF1  -2382
-#define OFF2  21750
-#define OFF3   1715
-#define OFF4    -82
+//Soft-Limits in Schritten (Motor 1 wird nach dem Homing durch die gemessenen Anschläge ersetzt)
+long limMin[4] = {-2200, -22667, -1720, -2400};
+long limMax[4] = { 2200,  22667,  1720,  2400};
 
-// Demo-Sequenz (Pick-and-Place Ablauf) 
-const float DEMO[][55] = {
-  {  0, 210,  85, 100},
-  {  0, 210,  15, 100},
-  {  0, 210,  15, 100},
-  {  0, 210,  15, 100},
-  {  0, 210,  45, 100},
-  {  210, 0,  45, 100},
-  {  210, 0,  15, 100},
-  {  210, 0,  15, 100},
-  {  210, 0,  15, 100},
-  {  100, 160,  15, 100},
-  {  100, 160,  15, 100},
-  {  100, 160,  15, 100},
-  {  100, 160,  45, 100},
-  {  -120, 120,  45, 100},
-  {  -120, 120,  15, 100},
-  {  -120, 120,  15, 100},
-  {  -120, 120,  15, 100},
-  {  -120, 120,  45, 100},
-  {  0, 210,  85, 100}, 
-  {  100, 160,  85, 100}, 
-  {  100, 160,  4,  39},  
-  {  100, 160,  45,  39},  
-  {  0, 210,  45, 39},  
-  {  0, 210,  10, 100},
-  {  0, 210,  45, 100},  
-  {  -120, 120,  45, 100}, 
-  {  -120, 120,  4, 39},
-  {  -120, 120,  45, 39}, 
-  {  0, 210,  45, 39},  
-  {  0, 210,  20, 100},
-  {  0, 210,  45, 100},
-  {  210, 0,  45, 100}, 
-  {  210, 0,  4, 39},
-  {  210, 0,  45, 39},
-  {  0, 210,  45, 39},  
-  {  0, 210,  30, 100},
-  {  0, 210,  45, 100},
-  {  0, 210,  29, 39},
-  {  0, 210,  45, 39},
-  {  100, 160,  45, 39}, 
-  {  100, 160,  4,  100},  
-  {  100, 160,  45, 100},
-  {  0, 210,  45, 100},
-  {  0, 210,  19, 39},
-  {  0, 210,  45, 39},
-  {  -120, 120,  45, 39}, 
-  {  -120, 120,  4, 100},
-  {  -120, 120,  45, 100},
-  {  0, 210,  45, 100},
-  {  0, 210,  9, 39},
-  {  0, 210,  45, 39},
-  {  210, 0,  45, 39}, 
-  {  210, 0,  4, 100},
-  {  210, 0,  45, 100},
-  {  0, 210,  85, 100},
+// Demo-Sequenz (Pick-and-Place Ablauf)
+const float DEMO[][4] = {
+  // Start / Nullposition (Stapel steht am Anfang manuell bei 0, 210)
+  {   0, 210, 85, 100}, // Nullposition
+  {   0, 210, 45, 100}, // Auf Arbeitshöhe über den Stapel fahren
+
+  // --- PHASE 1: Vom Stapel nehmen und verteilen (P1 -> P2 -> P3) ---
+  // Oberstes Teil (Z=29) -> P1 (100, 160)
+  {   0, 210, 29,  31},
+  {   0, 210, 45,  31},
+  { 100, 160, 45,  31},
+  { 100, 160,  4, 100},
+  { 100, 160, 45, 100},
+
+  // Mittleres Teil (Z=19) -> P2 (-120, 120)
+  {   0, 210, 45, 100},
+  {   0, 210, 19,  31},
+  {   0, 210, 45,  31},
+  {-120, 120, 45,  31},
+  {-120, 120,  4, 100},
+  {-120, 120, 45, 100},
+
+  // Unterstes Teil (Z=9) -> P3 (210, 0)
+  {   0, 210, 45, 100},
+  {   0, 210,  9,  31},
+  {   0, 210, 45,  31},
+  { 210,   0, 45,  31},
+  { 210,   0,  4, 100},
+  { 210,   0, 45, 100},
+
+  // --- PHASE 2: In anderer Reihenfolge wieder aufstapeln (P1 -> P3 -> P2) ---
+  // Von P1 (100, 160) -> Stapel unten (Z=10)
+  { 100, 160, 45, 100},
+  { 100, 160,  4,  31},
+  { 100, 160, 45,  31},
+  {   0, 210, 45,  31},
+  {   0, 210, 10, 100},
+  {   0, 210, 45, 100},
+
+  // Von P3 (210, 0) -> Stapel mitte (Z=20)
+  { 210,   0, 45, 100},
+  { 210,   0,  4,  31},
+  { 210,   0, 45,  31},
+  {   0, 210, 45,  31},
+  {   0, 210, 20, 100},
+  {   0, 210, 45, 100},
+
+  // Von P2 (-120, 120) -> Stapel oben (Z=30)
+  {-120, 120, 45, 100},
+  {-120, 120,  4,  31},
+  {-120, 120, 45,  31},
+  {   0, 210, 45,  31},
+  {   0, 210, 30, 100},
+
+  // Zurück zur Nullposition
+  {   0, 210, 85, 100},
 };
-const int DEMO_N = 55; 
+const int DEMO_N = 37;
 
 //Objekt-Instanzierung
 BluetoothSerial BT;
 FastAccelStepperEngine eng = FastAccelStepperEngine();
 FastAccelStepper *Motor1, *Motor2, *Motor3, *Motor4;
+FastAccelStepper *Motor[4];   //Index 0..3 = Motor 1..4
 Servo servoGripper;
 
 //Speicherstruct für eingegeben Sequenzen über Bluetooth oder serielle Schnittstelle
@@ -119,24 +141,16 @@ struct Punkt
   float z; 
   int greiferWinkel; 
 };
-Punkt sequenz[50];  //Array zum vorporgrammieren, maximal 50 programmierbare Schritte um Stack Overflow zu verhindern
+Punkt sequenz[50];  //Array zum vorprogrammieren, maximal 50 programmierbare Schritte
 int sequenzAnzahl = 0; //Aktuelle Anzahl gespeicherter Schritte
 
 //Globale Variablen
 uint32_t spd = 12500, acc = 7500; //Standard Betriebsgeschwindigkeit und -beschleunigung in Hz (Rechnung s. Studienprojekt)
-bool estop = false; //Not-Aus Flag (Deaktiviern des EN Pins - damit stoppen aller Motoren)
+bool estop = false; //Not-Aus Flag (Deaktivieren des EN Pins - damit stoppen aller Motoren)
 bool silent = false;  //Schaltet serielle Textausgaben silent
 bool loopStop = false;  //Flag zum Abbrechen von Schleifen
 
-//Homing ISR-Flags (valoatile, da Änderung des Interrupt stattfindet)
-volatile bool h1, h2, h3, h4;
-//Interrupt Service Routinen werden ausgeführt sobald Endschalter auslöst
-void IRAM_ATTR isr1() { h1 = true; }  //Endschalter 1 ausgelöst
-void IRAM_ATTR isr2() { h2 = true; }  //"-" 2 "-"
-void IRAM_ATTR isr3() { h3 = true; }  //"-" 3 "-"
-void IRAM_ATTR isr4() { h4 = true; }  //"-" 4 "-"
-
-//Ausgabefunktion sendet Text an seriellen Monitor
+//Ausgabefunktion sendet Text an seriellen Monitor und Bluetooth
 void out(String s) 
 {
   Serial.println(s);
@@ -157,58 +171,175 @@ void stopAll() {
   Motor3->forceStopAndNewPosition(Motor3->getCurrentPosition());
   Motor4->forceStopAndNewPosition(Motor4->getCurrentPosition());
 }
+//Prüft auf "stop"-Befehl (USB/Bluetooth), wird in allen Warteschleifen aufgerufen
+void pruefeStop()
+{
+  String cmd = "";
+  if (Serial.available()) cmd = Serial.readStringUntil('\n');
+  if (BT.available())     cmd = BT.readStringUntil('\n');
+  cmd.trim();
+  if (cmd == "stop") {
+    stopAll();
+    digitalWrite(EN_PIN, HIGH); //Motortreiber deaktivieren
+    estop = true;
+    out("Stop");
+  }
+}
 //Blockiert bis Motoren Zielposition erreicht haben und prüft auf stop-Befehl
 void waitAll() 
 {
   while (Motor1->isRunning() || Motor2->isRunning() || Motor3->isRunning() || Motor4->isRunning()) {
-    String cmd = "";
-    if (Serial.available()) cmd = Serial.readStringUntil('\n');
-    if (BT.available())     cmd = BT.readStringUntil('\n');
-    cmd.trim();
-    if (cmd == "stop") {
-      stopAll();
-      digitalWrite(EN_PIN, HIGH); //Motortreiber deaktivieren
-      estop = true;
-      return;
-    }
+    pruefeStop();
   }
 }
-//Homing-Funktion (Fährt einzelne Achse langsam gegen Endschalter und setzt Offset)
-void homeAxis(FastAccelStepper *m, volatile bool &flag, bool fwd, uint32_t searchSpd, long offset) 
+
+//Konfiguration eines TMC2209 über UART (Strom, Mikroschritte, StealthChop, StallGuard)
+void treiberKonfig(int i)
 {
-  flag = false;
-  m->setSpeedInHz(searchSpd); 
-  m->setAcceleration(50000);  //Hohe Beschleunigung für schnellen Stop
-
-  if (fwd) m->runForward(); 
-  else m->runBackward();
-  while (!flag) {} //Warten auf ISR-Trigger Flag auf true
-  
-  m->forceStopAndNewPosition(offset); 
-  delay(50);
+  TMC2209Stepper *d = Treiber[i];
+  d->begin();
+  d->pdn_disable(true);       //UART statt PDN-Pin
+  d->mstep_reg_select(true);  //Mikroschritte per Register (MS1/MS2 sind jetzt Adress-Pins)
+  d->I_scale_analog(false);   //Strom per UART statt VREF-Poti
+  d->toff(4);
+  d->blank_time(24);
+  d->microsteps(MICROSTEPS);
+  d->rms_current(STROM_BETRIEB[i]);
+  d->en_spreadCycle(false);   //StealthChop (Voraussetzung für StallGuard4)
+  d->pwm_autoscale(true);
+  d->TPWMTHRS(0);
+  d->TCOOLTHRS(12000000UL / (SG_MIN_HZ[i] * (256 / MICROSTEPS)));  //TSTEP bei SG_MIN_HZ, fCLK ca. 12 MHz
+  d->SGTHRS(SG_WERT[i]);
 }
-//Referenzfahrten für alle 4 Motoren
-void homing() {
-  stopAll(); delay(200); setSpeeds(); out("homing");
 
-  //1. Z-Achse (Motor 2)
-  homeAxis(Motor2, h2, true, 1500, OFF2);  
-  Motor2->setSpeedInHz(spd*1.6); Motor2->setAcceleration(acc*1.6);
-  Motor2->moveTo(0); while (Motor2->isRunning()) {}
-  //2. Basis XY (Motor 1)
-  homeAxis(Motor1, h1, false, 600, OFF1);  
-  Motor1->setSpeedInHz(spd); Motor1->setAcceleration(acc);
-  Motor1->moveTo(0); while (Motor1->isRunning()) {}
-  //3. Arm1 XY (Motor 3)
-  homeAxis(Motor3, h3, true, 600, OFF3);  
-  Motor3->setSpeedInHz(spd); Motor3->setAcceleration(acc);
-  Motor3->moveTo(0); while (Motor3->isRunning()) {}
-  //4. Greifer (Motor 4)
-  homeAxis(Motor4, h4, false, 600, OFF4);  
-  Motor4->setSpeedInHz(spd); Motor4->setAcceleration(acc);
-  Motor4->moveTo(0); while (Motor4->isRunning()) {}
+//Sensorloses Homing
+//Fährt Motor i in eine Richtung bis StallGuard auslöst (DIAG = HIGH)
+bool anschlagFahren(int i, bool fwd)
+{
+  FastAccelStepper *m = Motor[i];
+  m->setSpeedInHz(HOME_HZ[i]);
+  m->setAcceleration(HOME_ACC);
+  if (fwd) m->runForward();
+  else m->runBackward();
 
-  setSpeeds(); out("homing ok");
+  uint32_t start = millis();
+  while (true)
+  {
+    pruefeStop();
+    if (estop) return false;
+    uint32_t t = millis() - start;
+    if (t > ARM_MS && digitalRead(DIAG_PIN[i])) break;  //DIAG erst nach der Anlaufphase auswerten
+    if (t > HOME_TIMEOUT_MS[i]) 
+    {
+      stopAll();
+      out("Homing Timeout Motor " + String(i + 1));
+      return false;
+    }
+  }
+  m->forceStopAndNewPosition(m->getCurrentPosition());
+  delay(100);
+  return true;
+}
+//Relative Fahrt mit Homing-Geschwindigkeit (Rückzug vom Anschlag)
+bool fahreRel(int i, long steps)
+{
+  FastAccelStepper *m = Motor[i];
+  m->setSpeedInHz(HOME_HZ[i]);
+  m->setAcceleration(HOME_ACC);
+  m->move(steps);
+  while (m->isRunning()) 
+  {
+    pruefeStop();
+    if (estop) return false;
+  }
+  return true;
+}
+//Grobanfahrt, Rückzug, Feinanfahrt an einen Anschlag
+bool anschlagGenau(int i, bool fwd, long rueck)
+{
+  if (!anschlagFahren(i, fwd)) return false;
+  if (!fahreRel(i, fwd ? -rueck : rueck)) return false;
+  return anschlagFahren(i, fwd);
+}
+//Sucht beide Anschläge einer Drehachse, setzt die Mitte als Nullposition und die Soft-Limits
+bool mitteHomen(int i, long korr)
+{
+  if (!anschlagGenau(i, false, RUECK_ROT)) return false;   //negativer Anschlag
+  long negPos = Motor[i]->getCurrentPosition();
+  if (!anschlagGenau(i, true, RUECK_ROT)) return false;    //positiver Anschlag
+  long posPos = Motor[i]->getCurrentPosition();
+
+  long mitte = (negPos + posPos) / 2 + korr;
+  Motor[i]->forceStopAndNewPosition(posPos - mitte);       //Mitte der Anschläge = 0
+  limMin[i] = negPos - mitte + GRENZ_ABSTAND;
+  limMax[i] = posPos - mitte - GRENZ_ABSTAND;
+  out("M" + String(i + 1) + " Bereich: " + String((posPos - negPos) / SPD, 1) + " Grad, Limits "
+      + String(limMin[i]) + " .. " + String(limMax[i]));
+  return true;
+}
+//Abbruch: Motoren stoppen, Betriebsströme wieder setzen
+void homingFehler()
+{
+  stopAll();
+  for (int i = 0; i < 4; i++) Treiber[i]->rms_current(STROM_BETRIEB[i]);
+  out("Homing abgebrochen");
+}
+//Referenzfahrt
+void homing() 
+{
+  stopAll(); delay(200); setSpeeds();
+  out("homing");
+
+  //1. Z-Achse (Motor 2): nach oben (rückwärts) an den Anschlag, danach auf Referenzhöhe 85 mm
+  Treiber[1]->rms_current(STROM_HOMING[1]);
+  if (!anschlagGenau(1, false, RUECK_Z)) { homingFehler(); return; }
+  Motor2->forceStopAndNewPosition(-Z_TOP_STEPS);   //oberer Anschlag = 180 mm, bei Abweichung Z_TOP_STEPS feintunen
+  Treiber[1]->rms_current(STROM_BETRIEB[1]);
+  setSpeeds();
+  Motor2->moveTo(0);   //0 = 85 mm
+  waitAll();
+  if (estop) return;
+
+  //2. Arm 1 (Motor 3) und Greifer (Motor 4): manuell ausgerichtet, Nullposition = Stellung beim Einschalten
+  Motor3->moveTo(0);
+  Motor4->moveTo(0);
+  waitAll();
+  if (estop) return;
+
+  //3. Basis (Motor 1): beide Anschläge, Nullposition = Mitte (Arm gestreckt nach vorne)
+  Treiber[0]->rms_current(STROM_HOMING[0]);
+  if (!mitteHomen(0, M1_MITTE_KORR)) { homingFehler(); return; }
+  Treiber[0]->rms_current(STROM_BETRIEB[0]);
+  setSpeeds();
+  Motor1->moveTo(0);
+  waitAll();
+  if (estop) return;
+
+  /* SPÄTER: Arm 1 (Motor 3) sensorlos homen
+     Vorher im Debug-Sketch SGTHRS / Geschwindigkeit ermitteln und oben in SG_WERT[2], SG_MIN_HZ[2], HOME_HZ[2] eintragen.
+     Außerdem das manuelle "Motor3->moveTo(0);" in Schritt 2 entfernen.
+  Treiber[2]->rms_current(STROM_HOMING[2]);
+  if (!mitteHomen(2, 0)) { homingFehler(); return; }
+  Treiber[2]->rms_current(STROM_BETRIEB[2]);
+  setSpeeds();
+  Motor3->moveTo(0);
+  waitAll();
+  */
+
+  /* SPÄTER: Greifer (Motor 4) sensorlos homen, nur wenn die Mechanik zwei Anschläge hat <unsicher>
+     Werte in SG_WERT[3], SG_MIN_HZ[3], HOME_HZ[3] eintragen und "Motor4->moveTo(0);" in Schritt 2 entfernen.
+     Bei nur einem Anschlag stattdessen anschlagGenau(3, richtung, RUECK_ROT) nutzen und die Position
+     mit Motor4->forceStopAndNewPosition(...) auf einen festen Schrittwert setzen (analog zur Z-Achse).
+  Treiber[3]->rms_current(STROM_HOMING[3]);
+  if (!mitteHomen(3, 0)) { homingFehler(); return; }
+  Treiber[3]->rms_current(STROM_BETRIEB[3]);
+  setSpeeds();
+  Motor4->moveTo(0);
+  waitAll();
+  */
+
+  setSpeeds(); 
+  out("homing ok");
 }
 
 //Vorwärts Kinematik = Motorposition => kartesische Koordinaten
@@ -299,15 +430,15 @@ bool ik(float tx, float ty, float tz)
   long p2 = lround((Z0 - tz) * SPM);
   long p3 = lround(theta2 * SPD);
   long p4 = lround(phi    * SPD);
-  //Softwarebeggrenzung der Motorschritte um mechanische Kollisionen zu vermeiden
-  if (p1 < -2200 || p1 > 2200)   { if (!silent) out("Limit Motor1"); return false; }
-  if (p2 < -22667|| p2 > 22667)  { if (!silent) out("Limit Motor2"); return false; }
-  if (p3 < -1720 || p3 > 1720)   { if (!silent) out("Limit Motor3"); return false; }
+  //Softwarebegrenzung der Motorschritte um mechanische Kollisionen zu vermeiden
+  if (p1 < limMin[0] || p1 > limMax[0]) { if (!silent) out("Limit Motor1"); return false; }
+  if (p2 < limMin[1] || p2 > limMax[1]) { if (!silent) out("Limit Motor2"); return false; }
+  if (p3 < limMin[2] || p3 > limMax[2]) { if (!silent) out("Limit Motor3"); return false; }
   //Motoren bewegen zu Zielschritten
   Motor1->moveTo(p1); 
   Motor2->moveTo(p2); 
   Motor3->moveTo(p3);
-  if (p4 >= -2400 && p4 <= 2400)
+  if (p4 >= limMin[3] && p4 <= limMax[3])
   {
     Motor4->moveTo(p4);
   }
@@ -376,7 +507,7 @@ void parse(String &c)
   //Globale Systembefehle
   if (c == "stop")   { stopAll(); digitalWrite(EN_PIN, HIGH); estop = true; loopStop = true; out("Stop"); return; }
   if (c == "enable") { estop = false; loopStop = false; digitalWrite(EN_PIN, LOW); setSpeeds(); out("Enable"); return; }
-  if (estop) return; //Wet Notaus aktiv alle weiteren Befehle blockieren
+  if (estop) return; //Wenn Notaus aktiv alle weiteren Befehle blockieren
 
   //Standard-Einzelbefehle
   if (c == "ls")    { loopStop = true; out("Loop Stop"); return; }
@@ -431,22 +562,22 @@ void parse(String &c)
   if (c.startsWith("a1 ")) 
   {
     long t = lround(c.substring(3).toFloat() * SPD);
-    if (t >= -2200 && t <= 2200) { Motor1->moveTo(t); while(Motor1->isRunning()){} } return;
+    if (t >= limMin[0] && t <= limMax[0]) { Motor1->moveTo(t); while(Motor1->isRunning()){} } return;
   }
   if (c.startsWith("a2 "))
   {
     long t = lround((Z0 - c.substring(3).toFloat()) * SPM);
-    if (t >= -22667 && t <= 22667) { Motor2->moveTo(t); while(Motor2->isRunning()){} } return;
+    if (t >= limMin[1] && t <= limMax[1]) { Motor2->moveTo(t); while(Motor2->isRunning()){} } return;
   }
   if (c.startsWith("a3 ")) 
   {
     long t = lround(c.substring(3).toFloat() * SPD);
-    if (t >= -1715 && t <= 1715) { Motor3->moveTo(t); while(Motor3->isRunning()){} } return;
+    if (t >= limMin[2] && t <= limMax[2]) { Motor3->moveTo(t); while(Motor3->isRunning()){} } return;
   }
   if (c.startsWith("a4 ")) 
   {
     long t = lround(c.substring(3).toFloat() * SPD);
-    if (t >= -1200 && t <= 1200) { Motor4->moveTo(t); while(Motor4->isRunning()){} } return;
+    if (t >= limMin[3] && t <= limMax[3]) { Motor4->moveTo(t); while(Motor4->isRunning()){} } return;
   }
 
   //Direktbefehl Inverse Kinematik
@@ -492,29 +623,32 @@ void parse(String &c)
 void setup() 
 {
   Serial.begin(115200);
+  Serial.setTimeout(20);
   BT.begin("SCARA_DJ01"); //Bluetooth-Name
-  //Pin-Modes festlegen
+  BT.setTimeout(20);
+  Serial2.begin(115200, SERIAL_8N1, UART_RX, UART_TX);  //UART zu den TMC2209
+
+  //Treiber erst nach der Konfiguration freigeben
   pinMode(EN_PIN, OUTPUT); 
-  digitalWrite(EN_PIN, LOW);
-  pinMode(LIM1, INPUT_PULLUP);
-  pinMode(LIM2, INPUT_PULLUP);
-  pinMode(LIM3, INPUT_PULLUP);
-  pinMode(LIM4, INPUT); 
-  //FastAccelStepper engine starten und Pins zuweisen
+  digitalWrite(EN_PIN, HIGH);
+
+  //FastAccelStepper engine starten, Pins zuweisen und Treiber konfigurieren
   eng.init();
-  Motor1 = eng.stepperConnectToPin(Motor1_STEP); Motor1->setDirectionPin(Motor1_DIR);
-  Motor2 = eng.stepperConnectToPin(Motor2_STEP); Motor2->setDirectionPin(Motor2_DIR);
-  Motor3 = eng.stepperConnectToPin(Motor3_STEP); Motor3->setDirectionPin(Motor3_DIR);
-  Motor4 = eng.stepperConnectToPin(Motor4_STEP); Motor4->setDirectionPin(Motor4_DIR);
+  for (int i = 0; i < 4; i++)
+  {
+    pinMode(DIAG_PIN[i], INPUT);
+    Motor[i] = eng.stepperConnectToPin(STEP_PIN[i]);
+    Motor[i]->setDirectionPin(DIR_PIN[i], DIR_HIGH_UP[i]);
+    treiberKonfig(i);
+    if (Treiber[i]->version() != 0x21) out("Treiber " + String(i + 1) + " antwortet nicht (UART/Adresse pruefen)");
+  }
+  Motor1 = Motor[0]; Motor2 = Motor[1]; Motor3 = Motor[2]; Motor4 = Motor[3];
   setSpeeds();
+  digitalWrite(EN_PIN, LOW);
+
   //Servo intialisieren mit min und max Pulsbreite
   servoGripper.attach(SRV_PIN, 600, 2500); 
   servoGripper.write(100);
-  //Hardware-Interrupts an Endschalter pinnen
-  attachInterrupt(digitalPinToInterrupt(LIM1), isr1, RISING);
-  attachInterrupt(digitalPinToInterrupt(LIM2), isr2, RISING);
-  attachInterrupt(digitalPinToInterrupt(LIM3), isr3, RISING);
-  attachInterrupt(digitalPinToInterrupt(LIM4), isr4, RISING);
 
   out("SCARA-DJ01 Bereit!");
 }
